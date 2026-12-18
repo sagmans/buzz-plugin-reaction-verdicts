@@ -13,8 +13,8 @@
 #   complexity     lizard CCN and length check across every JavaScript file
 #   personal-data  no personal paths, tailnet names, tracker ids or keys
 #   dogfood        scripts/dogfood.mjs: the plugin with a fake Buzz host
-#   semgrep        semgrep with the p/javascript registry rules (network)
-#   trivy          trivy secret and misconfiguration scan (network)
+#   semgrep        semgrep with the vendored offline rules (.githooks/lib/semgrep)
+#   trivy          trivy secret and misconfiguration scan
 # Without a STEP it runs every offline step (js biome shell markdown complexity personal-data dogfood).
 #
 # Files to judge are the ones git tracks in the index (GIT_INDEX_FILE is
@@ -25,9 +25,12 @@ set -euo pipefail
 
 CHECK=check
 OFFLINE_STEPS=(js biome shell markdown complexity personal-data dogfood)
-# Network scanners must not hang a push forever.
-SCAN_TIMEOUT_SECONDS=300
-SEMGREP_CONFIG=p/javascript
+# Local checks and dogfood must fail explicitly instead of stalling.
+LOCAL_TIMEOUT_SECONDS=300
+DOGFOOD_TIMEOUT_SECONDS=180
+# Heavy scanners must not hang a push forever.
+SEMGREP_TIMEOUT_SECONDS=300
+TRIVY_TIMEOUT_SECONDS=300
 TRIVY_SCANNERS=secret,misconfig
 MARKDOWN_CONFIG=.githooks/lib/markdownlint.jsonc
 BIOME_CONFIG=biome.json
@@ -35,6 +38,7 @@ MISE_CONFIG=mise.toml
 # Shared hook template files (.githooks/<hook> and .githooks/lib/*) are owned
 # by the template repository; repo-owned .githooks/*.d/* still runs checks.
 TEMPLATE_HOOK_RE='^\.githooks/lib/|^\.githooks/[^/]+$'
+TEMPLATE_SHELL_RE="($TEMPLATE_HOOK_RE|^scripts/setup-hooks$)"
 # Patterns for reading the pinned Biome version from mise.toml and CLI output.
 MISE_SECTION_RE='^[[:space:]]*\[([^]]+)\][[:space:]]*$'
 MISE_BIOME_PIN_RE='^[[:space:]]*biome[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$'
@@ -54,9 +58,9 @@ SEMGREP_MIN_VERSION=1.182.0
 TRIVY_MIN_VERSION=0.60.0
 DOGFOOD=scripts/dogfood.mjs
 PLUGIN_MODULE=plugin/plugin.js
-# The repository's own shell: hook checks and scripts. The generic template
-# files are linted where the template lives, and are never edited here.
-OWN_SHELL_GLOBS=('.githooks/*.d/*' 'scripts/check')
+# Dynamic tracked shell discovery excludes shared template files, which are
+# linted where the template lives and never edited here.
+SHELL_SHEBANG_RE='^#![[:space:]]*/(usr/)?bin/(env[[:space:]]+(-S[[:space:]]+)?)?(ba|z|k|da)?sh([[:space:]]|$)'
 # Optional shellcheck rules turned off, each a style choice that finds no bug:
 # SC2250: braces around every variable; the hook template does not use them.
 # SC2310: functions here return explicit statuses that every caller checks, so
@@ -83,9 +87,10 @@ root=$(cd "${CHECK_ROOT:-$top}" && pwd -P)
 checks_top=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=SCRIPTDIR/../.githooks/lib/tools.sh
 . "$checks_top/.githooks/lib/tools.sh"
-# run_with_timeout, which the network scanners below need, lives here.
+# The shared watchdog bounds local tools and scanners on macOS too.
 # shellcheck source=SCRIPTDIR/../.githooks/lib/helpers.sh
 . "$checks_top/.githooks/lib/helpers.sh"
+SEMGREP_RULES_DIR="$checks_top/.githooks/lib/semgrep"
 
 # Resolve pinned CLI tools directly from the trusted checkout's mise.toml
 # before shims or ambient PATH, and ignore any untrusted mise.toml inside a
@@ -226,11 +231,39 @@ step_biome() {
 }
 
 step_shell() {
-	local files=() list path
+	local files=() list_file path first
 	require_tool "$CHECK" shellcheck "$SHELLCHECK_MIN_VERSION" 'install shellcheck (brew install shellcheck)' shellcheck --version || return 1
 	require_tool "$CHECK" shfmt "$SHFMT_MIN_VERSION" 'install shfmt (mise install, see mise.toml)' shfmt --version || return 1
-	list=$(tracked "${OWN_SHELL_GLOBS[@]}") || return 1
-	while IFS= read -r path; do [[ -z $path ]] || files+=("$root/$path"); done <<<"$list"
+	list_file=$(mktemp "${TMPDIR:-/tmp}/rv-shell-list.XXXXXX")
+	# Only the temporary index list created above, never a computed parent.
+	# shellcheck disable=SC2329  # invoked via trap
+	cleanup_shell_list() {
+		local rc=$?
+		case "${list_file:-}" in
+		*/rv-shell-list.*) rm -f -- "$list_file" ;;
+		*) ;;
+		esac
+		trap - RETURN
+		return "$rc"
+	}
+	trap cleanup_shell_list RETURN EXIT INT TERM
+	if ! git -C "$top" ls-files -z >"$list_file"; then
+		echo >&2 "❌ shell: cannot list tracked files"
+		return 1
+	fi
+	while IFS= read -r -d '' path; do
+		[[ -n $path ]] || continue
+		[[ $path =~ $TEMPLATE_SHELL_RE ]] && continue
+		if [[ -L "$root/$path" || ! -f "$root/$path" ]]; then
+			echo >&2 "❌ shell: missing or symlinked file $path"
+			return 1
+		fi
+		first=''
+		IFS= read -r first <"$root/$path" || true
+		if [[ $path == *.sh ]] || [[ $first =~ $SHELL_SHEBANG_RE ]]; then
+			files+=("$root/$path")
+		fi
+	done <"$list_file"
 	[[ ${#files[@]} -gt 0 ]] || {
 		echo "check shell: nothing to check"
 		return 0
@@ -328,26 +361,40 @@ step_dogfood() {
 }
 
 step_semgrep() {
-	local rc=0
-	require_tool "$CHECK" semgrep "$SEMGREP_MIN_VERSION" 'install semgrep (brew install semgrep)' semgrep --version || return 1
-	run_with_timeout "$SCAN_TIMEOUT_SECONDS" semgrep scan --config "$SEMGREP_CONFIG" \
-		--metrics=off --disable-version-check --error --quiet "$root" || rc=$?
-	[[ $rc -ne 124 ]] || echo >&2 "❌ semgrep: no result after ${SCAN_TIMEOUT_SECONDS}s"
-	[[ $rc -eq 0 ]] || {
-		echo >&2 "❌ semgrep: findings or scanner error (status $rc)"
+	local files=() list path
+	list=$(tracked '*.js' '*.mjs' '*.cjs') || return 1
+	while IFS= read -r path; do
+		[[ -n $path ]] || continue
+		[[ $path =~ $TEMPLATE_HOOK_RE ]] && continue
+		if [[ -L "$root/$path" || ! -f "$root/$path" ]]; then
+			echo >&2 "❌ semgrep: missing or symlinked file $path"
+			return 1
+		fi
+		files+=("$root/$path")
+	done <<<"$list"
+	[[ ${#files[@]} -gt 0 ]] || {
+		echo "check semgrep: nothing to check"
+		return 0
+	}
+	run_step 'semgrep version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" semgrep "$SEMGREP_MIN_VERSION" 'install semgrep (brew install semgrep)' semgrep --version || return 1
+	run_step 'semgrep vendored scan' "$SEMGREP_TIMEOUT_SECONDS" \
+		env SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 \
+		semgrep scan --config "$SEMGREP_RULES_DIR" --metrics=off --disable-version-check \
+		--severity ERROR --error --quiet -- "${files[@]}" || {
+		echo >&2 "❌ semgrep: findings or scanner error"
 		return 1
 	}
-	echo "check semgrep: ok"
+	echo "check semgrep: ok (${#files[@]} files)"
 }
 
 step_trivy() {
-	local rc=0
-	require_tool "$CHECK" trivy "$TRIVY_MIN_VERSION" 'install trivy (brew install trivy)' trivy --version || return 1
-	run_with_timeout "$SCAN_TIMEOUT_SECONDS" trivy fs --scanners "$TRIVY_SCANNERS" --exit-code 1 \
-		--quiet --skip-version-check --disable-telemetry "$root" || rc=$?
-	[[ $rc -ne 124 ]] || echo >&2 "❌ trivy: no result after ${SCAN_TIMEOUT_SECONDS}s"
-	[[ $rc -eq 0 ]] || {
-		echo >&2 "❌ trivy: findings or scanner error (status $rc)"
+	run_step 'trivy version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" trivy "$TRIVY_MIN_VERSION" 'install trivy (brew install trivy)' trivy --version || return 1
+	run_step 'trivy scan' "$TRIVY_TIMEOUT_SECONDS" \
+		trivy fs --scanners "$TRIVY_SCANNERS" --exit-code 1 \
+		--quiet --skip-version-check --disable-telemetry --timeout "${TRIVY_TIMEOUT_SECONDS}s" "$root" || {
+		echo >&2 "❌ trivy: findings or scanner error"
 		return 1
 	}
 	echo "check trivy: ok"
@@ -358,7 +405,15 @@ main() {
 	[[ ${#steps[@]} -gt 0 ]] || steps=("${OFFLINE_STEPS[@]}")
 	for name in "${steps[@]}"; do
 		case "$name" in
-		js | biome | shell | markdown | complexity | personal-data | dogfood | semgrep | trivy) "step_${name//-/_}" ;;
+		js | biome | shell | markdown | complexity | personal-data)
+			run_step "check $name" "$LOCAL_TIMEOUT_SECONDS" "step_${name//-/_}" || return 1
+			;;
+		dogfood)
+			run_step "check $name" "$DOGFOOD_TIMEOUT_SECONDS" step_dogfood || return 1
+			;;
+		semgrep | trivy)
+			"step_${name//-/_}" || return 1
+			;;
 		*)
 			echo >&2 "❌ check: unknown step '$name' (see the usage at the top of scripts/check)"
 			return 2
