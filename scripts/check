@@ -43,8 +43,8 @@ BIOME_VERSION_RE='Version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)'
 # every file so old functions cannot drift past them unnoticed.
 LIZARD_MAX_CCN=15
 LIZARD_MAX_LENGTH=100
-# Security floor: carries the November 2026 Node.js CVE fixes.
-NODE_MIN_VERSION=24.22.3
+# Security floor: carries the December 2026 Node.js CVE fixes.
+NODE_MIN_VERSION=24.24.0
 # Minimum versions: the releases these flags and rule sets were verified with.
 SHELLCHECK_MIN_VERSION=0.10.0
 SHFMT_MIN_VERSION=3.8.0
