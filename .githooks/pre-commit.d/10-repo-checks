@@ -1,26 +1,61 @@
 #!/usr/bin/env bash
 # The plugin ships as committed source with no build or CI, so every commit
 # must already hold code that parses, lints, keeps personal data out and
-# passes the fake-host dogfood run. The checks read a snapshot of the staged
-# index, so `commit -a`, `commit <paths>` and partly staged files are judged by
-# what the commit will hold, and the snapshot's own scripts/check runs, so a
-# change to the checks is judged by the checks it commits.
+# passes the fake-host dogfood run. The checks read a symlink-guarded snapshot
+# of the staged index, so `commit -a`, `commit <paths>` and partly staged files
+# are judged by what the commit will hold, and the snapshot's own scripts/check
+# runs, so a change to the checks is judged by the checks it commits.
 set -euo pipefail
 # shellcheck source=SCRIPTDIR/../lib/helpers.sh
 . "${HOOK_HELPERS:?run from .githooks (scripts/setup-hooks)}"
 
+readonly TMP_PREFIX='rv-staged'
+readonly CHECK_SCRIPT='scripts/check'
 # Markdown is linted by the generic pre-commit check already.
-STEPS=(js biome shell personal-data dogfood)
+readonly -a STEPS=(js biome shell personal-data dogfood)
 
 top=$(git rev-parse --show-toplevel)
 cd "$top"
-snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rv-staged.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/${TMP_PREFIX}.XXXXXX")
 # Only the mktemp directory made above, never a computed parent.
-trap 'case "$snapshot" in */rv-staged.*) rm -rf -- "$snapshot" ;; esac' EXIT
-staged_git checkout-index --all --force --prefix="$snapshot/"
-if [[ ! -x "$snapshot/scripts/check" ]]; then
-	echo >&2 "❌ pre-commit: scripts/check is not staged as an executable file"
+# shellcheck disable=SC2329  # invoked via trap
+cleanup() {
+	local rc=$?
+	case "${tmp:-}" in
+	*/"${TMP_PREFIX}".*) rm -rf -- "$tmp" ;;
+	*) ;;
+	esac
+	return "$rc"
+}
+trap cleanup EXIT INT TERM
+
+index_list="$tmp/index-entries"
+snapshot="$tmp/tree"
+mkdir -p "$snapshot"
+
+if ! staged_git ls-files -s -z >"$index_list"; then
+	echo >&2 "❌ pre-commit: cannot list staged index entries"
 	exit 1
 fi
-echo "pre-commit: scripts/check ${STEPS[*]} (staged snapshot)"
-GIT_INDEX_FILE=$PROJECT_HOOK_INDEX_FILE CHECK_ROOT=$snapshot "$snapshot/scripts/check" "${STEPS[@]}"
+
+regular=()
+while IFS= read -r -d '' entry; do
+	mode=${entry%% *}
+	path=${entry#*$'\t'}
+	case "$mode" in
+	100644 | 100755) regular+=("$path") ;;
+	*)
+		echo >&2 "❌ pre-commit: staged non-regular entry (mode $mode): $path"
+		exit 1
+		;;
+	esac
+done <"$index_list"
+[[ ${#regular[@]} -gt 0 ]] || exit 0
+printf '%s\0' "${regular[@]}" | staged_git checkout-index -f -z --stdin --prefix="$snapshot/"
+
+if [[ -L "$snapshot/$CHECK_SCRIPT" || ! -x "$snapshot/$CHECK_SCRIPT" ]]; then
+	echo >&2 "❌ pre-commit: $CHECK_SCRIPT is not staged as a regular executable file"
+	exit 1
+fi
+echo "pre-commit: $CHECK_SCRIPT ${STEPS[*]} (staged snapshot)"
+GIT_INDEX_FILE=$PROJECT_HOOK_INDEX_FILE CHECK_ROOT=$snapshot "$snapshot/$CHECK_SCRIPT" "${STEPS[@]}"

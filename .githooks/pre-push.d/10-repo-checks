@@ -1,28 +1,52 @@
 #!/usr/bin/env bash
 # Every commit that leaves the machine must pass the repository checks, also
 # commits made with hooks off. The offline checks run on each pushed commit;
-# the network scanners (semgrep registry rules, trivy) run once on the tip,
-# because only the published state is installed by users. This checkout's
-# scripts/check judges each commit's tree, not the commit's own copy: older
-# commits may have no copy, and a commit must not weaken the checks on it.
+# the heavy scanners (vendored semgrep across the whole tree, trivy) run once
+# on each unique pushed tip, because only the published state is installed by
+# users. This checkout's scripts/check judges each commit's tree, not the
+# commit's own copy: older commits may have no copy, and a commit must not
+# weaken the checks on it.
 set -euo pipefail
 # shellcheck source=SCRIPTDIR/../lib/helpers.sh
 . "${HOOK_HELPERS:?run from .githooks (scripts/setup-hooks)}"
 
-TIP_STEPS=(semgrep trivy)
-check="$(git rev-parse --show-toplevel)/scripts/check"
+readonly CHECK_SCRIPT='scripts/check'
+readonly REPO_CHECK_TIMEOUT_SECONDS=900
+readonly TIP_SCAN_TIMEOUT_SECONDS=600
+readonly -a TIP_STEPS=(semgrep trivy)
+
+check="$(git rev-parse --show-toplevel)/$CHECK_SCRIPT"
+if [[ -L $check || ! -x $check ]]; then
+	echo >&2 "❌ pre-push: $CHECK_SCRIPT is missing, a symlink, or not executable"
+	exit 1
+fi
 
 # Exported by .githooks/pre-push with git's ref lines.
 : "${HOOK_STDIN_FILE:?run from .githooks/pre-push}"
 # for loop, not `| while`: a failure must exit this script (fail closed).
 shas=$(pushed_shas <"$HOOK_STDIN_FILE") || exit 1
-tip=""
+
+tips=()
+seen=' '
+# shellcheck disable=SC2034  # local_ref/remote_ref/remote_sha required by git hook protocol
+while read -r local_ref local_sha remote_ref remote_sha; do
+	[[ -n $local_sha ]] || continue
+	is_null_oid "$local_sha" && continue
+	tip=$(git rev-parse --verify -q "${local_sha}^{commit}") || {
+		echo >&2 "❌ pre-push: cannot resolve $local_ref to a commit"
+		exit 1
+	}
+	[[ $seen == *" $tip "* ]] && continue
+	seen+="$tip "
+	tips+=("$tip")
+done <"$HOOK_STDIN_FILE"
+
 for sha in $shas; do
-	echo "pre-push: scripts/check on $sha"
-	at_sha "$sha" "$check" || exit 1
-	tip=$sha
+	echo "pre-push: $CHECK_SCRIPT on $sha"
+	at_sha "$sha" run_step "repository checks (${sha:0:12})" "$REPO_CHECK_TIMEOUT_SECONDS" "$check" || exit 1
 done
-if [[ -n $tip ]]; then
-	echo "pre-push: scripts/check ${TIP_STEPS[*]} on $tip"
-	at_sha "$tip" "$check" "${TIP_STEPS[@]}" || exit 1
-fi
+
+for tip in ${tips[@]+"${tips[@]}"}; do
+	echo "pre-push: $CHECK_SCRIPT ${TIP_STEPS[*]} on $tip"
+	at_sha "$tip" run_step "repository tip scanners (${tip:0:12})" "$TIP_SCAN_TIMEOUT_SECONDS" "$check" "${TIP_STEPS[@]}" || exit 1
+done
