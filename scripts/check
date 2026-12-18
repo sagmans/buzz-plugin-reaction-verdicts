@@ -120,11 +120,54 @@ else
 	use_mise_tools "$checks_top" "$root"
 fi
 
-# tracked <glob>... -- print tracked paths that match a glob, one per line.
-# Callers capture the list before they loop, so a git failure stops the step
-# instead of looking like an empty repository (fail closed).
-tracked() {
-	git -C "$top" ls-files -- "$@"
+# Cache tracked paths once at startup so every check reads one verified index
+# snapshot and temporary listing files are cleared without leaving step traps.
+TRACKED_FILES=()
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rv-check.XXXXXX")
+# Only the mktemp directory this run created, never a computed parent.
+cleanup_tmp() {
+	local rc=$?
+	case "${tmp:-}" in
+	*/rv-check.*) rm -rf -- "$tmp" ;;
+	*) ;;
+	esac
+	return "$rc"
+}
+trap cleanup_tmp EXIT
+trap 'trap - INT TERM; cleanup_tmp; exit 130' INT
+trap 'trap - INT TERM; cleanup_tmp; exit 143' TERM
+
+load_tracked_files() {
+	local path
+	git -C "$top" ls-files -z >"$tmp/tracked.z" || {
+		echo >&2 "❌ check: cannot list tracked files"
+		return 1
+	}
+	while IFS= read -r -d '' path; do
+		[[ -n $path ]] && TRACKED_FILES+=("$path")
+	done <"$tmp/tracked.z"
+}
+load_tracked_files || exit 1
+
+# Print tracked paths matching any extension (without leading dot), one per line.
+tracked_with() {
+	local path ext
+	for path in "${TRACKED_FILES[@]}"; do
+		for ext in "$@"; do
+			case "$path" in
+			*."$ext")
+				printf '%s\n' "$path"
+				break
+				;;
+			*) ;;
+			esac
+		done
+	done
+}
+
+# Enforce the pinned Node.js security floor wherever JS execution is needed.
+require_node() {
+	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version || return 1
 }
 
 # Exact Biome version pinned under [tools] in mise.toml, so an outdated
@@ -151,9 +194,9 @@ biome_pinned_version() {
 
 step_js() {
 	local path scripts data
-	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version || return 1
-	scripts=$(tracked '*.js' '*.mjs' '*.cjs') || return 1
-	data=$(tracked '*.json') || return 1
+	require_node || return 1
+	scripts=$(tracked_with js mjs cjs)
+	data=$(tracked_with json)
 	while IFS= read -r path; do
 		[[ -n $path ]] || continue
 		node --check "$root/$path" || {
@@ -176,7 +219,7 @@ step_js() {
 # the exact Biome version pinned in mise.toml so local hooks never drift.
 step_biome() {
 	local files=() list path config_root config_file pin_file pinned biome_bin out version
-	list=$(tracked '*.js' '*.mjs' '*.cjs' '*.json') || return 1
+	list=$(tracked_with js mjs cjs json)
 	while IFS= read -r path; do
 		[[ -n $path ]] || continue
 		[[ $path =~ $TEMPLATE_HOOK_RE ]] && continue
@@ -231,28 +274,10 @@ step_biome() {
 }
 
 step_shell() {
-	local files=() list_file path first
+	local files=() path first
 	require_tool "$CHECK" shellcheck "$SHELLCHECK_MIN_VERSION" 'install shellcheck (brew install shellcheck)' shellcheck --version || return 1
 	require_tool "$CHECK" shfmt "$SHFMT_MIN_VERSION" 'install shfmt (mise install, see mise.toml)' shfmt --version || return 1
-	list_file=$(mktemp "${TMPDIR:-/tmp}/rv-shell-list.XXXXXX")
-	# Only the temporary index list created above, never a computed parent.
-	# shellcheck disable=SC2329  # invoked via trap
-	cleanup_shell_list() {
-		local rc=$?
-		case "${list_file:-}" in
-		*/rv-shell-list.*) rm -f -- "$list_file" ;;
-		*) ;;
-		esac
-		trap - RETURN
-		return "$rc"
-	}
-	trap cleanup_shell_list RETURN EXIT INT TERM
-	if ! git -C "$top" ls-files -z >"$list_file"; then
-		echo >&2 "❌ shell: cannot list tracked files"
-		return 1
-	fi
-	while IFS= read -r -d '' path; do
-		[[ -n $path ]] || continue
+	for path in "${TRACKED_FILES[@]}"; do
 		[[ $path =~ $TEMPLATE_SHELL_RE ]] && continue
 		if [[ -L "$root/$path" || ! -f "$root/$path" ]]; then
 			echo >&2 "❌ shell: missing or symlinked file $path"
@@ -263,7 +288,7 @@ step_shell() {
 		if [[ $path == *.sh ]] || [[ $first =~ $SHELL_SHEBANG_RE ]]; then
 			files+=("$root/$path")
 		fi
-	done <"$list_file"
+	done
 	[[ ${#files[@]} -gt 0 ]] || {
 		echo "check shell: nothing to check"
 		return 0
@@ -284,7 +309,7 @@ step_shell() {
 step_markdown() {
 	local files=() list path
 	require_tool "$CHECK" markdownlint-cli2 "$MARKDOWNLINT_MIN_VERSION" 'install markdownlint-cli2 (mise install, see mise.toml)' markdownlint-cli2 --help || return 1
-	list=$(tracked '*.md') || return 1
+	list=$(tracked_with md)
 	while IFS= read -r path; do [[ -z $path ]] || files+=("$path"); done <<<"$list"
 	[[ ${#files[@]} -gt 0 ]] || return 0
 	(cd "$root" && markdownlint-cli2 --config "$checks_top/$MARKDOWN_CONFIG" "${files[@]}") ||
@@ -298,7 +323,7 @@ step_markdown() {
 step_complexity() {
 	local files=() list path
 	require_tool "$CHECK" lizard "$LIZARD_MIN_VERSION" 'install lizard (mise install, see mise.toml)' lizard --version || return 1
-	list=$(tracked '*.js' '*.mjs' '*.cjs') || return 1
+	list=$(tracked_with js mjs cjs)
 	while IFS= read -r path; do
 		[[ -n $path ]] || continue
 		[[ $path =~ $TEMPLATE_HOOK_RE ]] && continue
@@ -317,11 +342,9 @@ step_complexity() {
 }
 
 step_personal_data() {
-	local args=() pattern found=0 path out rc list
-	list=$(tracked '*') || return 1
+	local args=() pattern found=0 path out rc
 	for pattern in "${PERSONAL_DATA_PATTERNS[@]}"; do args+=(-e "$pattern"); done
-	while IFS= read -r path; do
-		[[ -n $path ]] || continue
+	for path in "${TRACKED_FILES[@]}"; do
 		# -I skips binary files. grep exits 1 for no match; any other failure
 		# means the file was not scanned, which must block like a finding.
 		rc=0
@@ -337,7 +360,7 @@ step_personal_data() {
 			return 1
 			;;
 		esac
-	done <<<"$list"
+	done
 	if [[ $found -ne 0 ]]; then
 		echo >&2 "❌ personal-data: replace the lines above with neutral examples (the user, example.ts.net)"
 		return 1
@@ -356,13 +379,13 @@ step_dogfood() {
 		echo >&2 "❌ dogfood: $DOGFOOD exists but $PLUGIN_MODULE is missing"
 		return 1
 	}
-	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version || return 1
+	require_node || return 1
 	node "$root/$DOGFOOD" --plugin "$root/$PLUGIN_MODULE"
 }
 
 step_semgrep() {
 	local files=() list path
-	list=$(tracked '*.js' '*.mjs' '*.cjs') || return 1
+	list=$(tracked_with js mjs cjs)
 	while IFS= read -r path; do
 		[[ -n $path ]] || continue
 		[[ $path =~ $TEMPLATE_HOOK_RE ]] && continue
